@@ -75,7 +75,24 @@ def content_recommend(title_query, movies, cosine_sim, indices, top_n=10):
     return result
 
 
-def build_collab_model(movies, ratings, n_factors=50):
+def _svd_scores(user_movie, n_factors=50, center=True):
+    """
+    Truncated SVD of the user x movie matrix.
+    center=True: subtract each user's mean rating (on rated films only) first, so a
+    harsh rater and a generous rater look alike; unrated cells stay 0 = "no opinion".
+    """
+    mat = user_movie.values.astype(float)
+    means = np.zeros(mat.shape[0])
+    if center:
+        rated = mat > 0
+        counts = np.maximum(rated.sum(axis=1), 1)
+        means = mat.sum(axis=1) / counts
+        mat = np.where(rated, mat - means[:, None], 0.0)
+    U, sigma, Vt = svds(csr_matrix(mat), k=min(n_factors, min(mat.shape) - 1))
+    return U @ np.diag(sigma) @ Vt + means[:, None]
+
+
+def build_collab_model(movies, ratings, n_factors=50, center=False):
     """
     Builds a user × movie rating matrix.
     Applies SVD (matrix factorisation) to discover latent taste factors.
@@ -86,10 +103,7 @@ def build_collab_model(movies, ratings, n_factors=50):
     user_movie = ratings.pivot_table(index="userId", columns="movieId", values="rating").fillna(0)
     sparse_mat = csr_matrix(user_movie.values)
 
-    U, sigma, Vt = svds(sparse_mat, k=n_factors)
-    sigma_diag   = np.diag(sigma)
-
-    predicted = np.dot(np.dot(U, sigma_diag), Vt)
+    predicted = _svd_scores(user_movie, n_factors, center)
     preds_df   = pd.DataFrame(predicted, columns=user_movie.columns, index=user_movie.index)
 
     print(f"   User-movie matrix  : {sparse_mat.shape}")
@@ -116,13 +130,7 @@ def collab_recommend(user_id, preds_df, user_movie, movies, top_n=10):
     result["predicted_rating"] = recs
     return result.sort_values("predicted_rating", ascending=False)
 
-    if not content_recs.empty and "cosine_score" in content_recs.columns:
-        content_recs["norm_content"] = (content_recs["cosine_score"] - content_recs["cosine_score"].min()) / \
-                                       (content_recs["cosine_score"].max() - content_recs["cosine_score"].min() + 1e-9)
 
-    if not collab_recs.empty and "predicted_rating" in collab_recs.columns:
-        collab_recs["norm_collab"] = (collab_recs["predicted_rating"] - collab_recs["predicted_rating"].min()) / \
-                                     (collab_recs["predicted_rating"].max() - collab_recs["predicted_rating"].min() + 1e-9)
 def hybrid_recommend(title_query, user_id, movies, cosine_sim,
                      indices, preds_df, user_movie, top_n=10):
     """
@@ -204,39 +212,54 @@ def hybrid_recommend(title_query, user_id, movies, cosine_sim,
             "hybrid_score"
         ]
     ].reset_index(drop=True)
-def mean_average_precision(ratings, preds_df, user_movie, movies, n_users=50, k=10):
+def evaluate_holdout(ratings, k=10, test_frac=0.2, n_factors=50, seed=42):
     """
-    For a sample of users, holds out their top-rated films as ground truth.
-    Computes MAP@k over collaborative filtering predictions.
+    Honest offline evaluation (v1 measured MAP on the SAME ratings the model was
+    trained on, which is data leakage and inflates the score).
+
+    For every user, hide a random 20% of their ratings. Train on the remaining 80%.
+    For each user, rank all films they have NOT rated in the training data and check
+    how many of their hidden films rated >= 4 land in the top k.
+
+    Compares: popularity baseline, plain SVD, mean-centred SVD.
     """
-    print("📊 Evaluating system — computing MAP@10...")
-    sample_users = ratings["userId"].unique()[:n_users]
-    ap_scores    = []
+    rng = np.random.default_rng(seed)
+    test_mask = rng.random(len(ratings)) < test_frac
+    train, test = ratings[~test_mask], ratings[test_mask]
+    liked = test[test["rating"] >= 4].groupby("userId")["movieId"].apply(set)
 
-    for uid in sample_users:
-        if uid not in user_movie.index or uid not in preds_df.index:
-            continue
+    user_movie = train.pivot_table(index="userId", columns="movieId", values="rating").fillna(0)
+    seen = user_movie.values > 0
+    cols = np.array(user_movie.columns)
 
-        rated = user_movie.loc[uid]
-        ground_truth = set(rated[rated >= 4].index)   # films user rated ≥ 4
-        if len(ground_truth) < 2:
-            continue
+    popularity = np.tile((user_movie.values > 0).sum(axis=0).astype(float), (len(user_movie), 1))
+    models = {
+        "popularity baseline": popularity,
+        "SVD (plain)": _svd_scores(user_movie, n_factors, center=False),
+        "SVD (mean-centred)": _svd_scores(user_movie, n_factors, center=True),
+    }
 
-        predictions  = preds_df.loc[uid].sort_values(ascending=False).head(k).index
-        hits, prec_sum = 0, 0.0
-
-        for rank, movie_id in enumerate(predictions, 1):
-            if movie_id in ground_truth:
-                hits += 1
-                prec_sum += hits / rank
-
-        ap = prec_sum / min(len(ground_truth), k) if hits > 0 else 0.0
-        ap_scores.append(ap)
-
-    map_score = np.mean(ap_scores) if ap_scores else 0.0
-    print(f"   Users evaluated : {len(ap_scores)}")
-    print(f"   MAP@{k} Score   : {map_score:.4f}\n")
-    return map_score
+    results = {}
+    for name, scores in models.items():
+        scores = np.where(seen, -np.inf, scores)                 # never recommend what they rated
+        precisions, recalls, aps = [], [], []
+        for row, uid in enumerate(user_movie.index):
+            truth = liked.get(uid)
+            if not truth:
+                continue
+            top = cols[np.argpartition(-scores[row], k)[:k]]
+            top = top[np.argsort(-scores[row][np.searchsorted(cols, top)])]
+            hits, prec_sum = 0, 0.0
+            for rank, mid in enumerate(top, 1):
+                if mid in truth:
+                    hits += 1
+                    prec_sum += hits / rank
+            precisions.append(hits / k)
+            recalls.append(hits / len(truth))
+            aps.append(prec_sum / min(len(truth), k))
+        results[name] = {f"precision@{k}": np.mean(precisions), f"recall@{k}": np.mean(recalls),
+                         f"MAP@{k}": np.mean(aps), "users": len(aps)}
+    return results
 
 
 def main():
@@ -252,7 +275,12 @@ def main():
 
     preds_df, user_movie = build_collab_model(movies, ratings)
 
-    map_score = mean_average_precision(ratings, preds_df, user_movie, movies)
+    print("📊 Evaluating on a 20% held-out split (this is the honest number)...")
+    results = evaluate_holdout(ratings)
+    for name, r in results.items():
+        print(f"   {name:22} " + "  ".join(f"{m}={v:.4f}" for m, v in r.items() if m != "users"))
+    map_score = results["SVD (plain)"]["MAP@10"]
+    print()
 
     print("─" * 55)
     print("  Ready! Enter a movie title to get recommendations.")
